@@ -28,7 +28,7 @@ def to_wav16k(data: bytes, workdir: str, name: str = "in") -> str:
         proc = subprocess.run(
             [ffmpeg_bin(), "-y", "-loglevel", "error", "-i", src,
              "-ar", "16000", "-ac", "1", dst],
-            capture_output=True, timeout=120,
+            capture_output=True, timeout=120, check=False,
         )
         if proc.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 44:
             return dst

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mlx-asr-server"
-version = "0.2.0"
+version = "0.3.0"
 description = "OpenAI-compatible local speech-to-text HTTP server for Apple Silicon (MLX)"
 readme = "README.md"
 requires-python = ">=3.10"

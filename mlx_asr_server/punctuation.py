@@ -1,21 +1,100 @@
-"""Local FireRedPunc restoration for unpunctuated FireRedASR2-AED output."""
+"""Operator-configured punctuation, defaulting to FireRedPunc for FireRedASR2-AED."""
 
+import importlib
+import inspect
 import logging
 import re
 import threading
+from collections.abc import Callable
+from pathlib import Path
 
 _LOG = logging.getLogger(__name__)
 
 
+def make_punctuator(config: dict) -> Callable[[str, str], str] | None:
+    """Build once from trusted operator configuration, never from request data.
+
+    auto restores FireRed AED only; firered forces restoration for any ASR;
+    native/off keep the ASR output unchanged. Optional auto/firered `model`
+    is a local directory containing tokenizer.json and punc.q8w.onnx.
+
+    custom requires `callable` (installed "package.module:function") and
+    accepts an `options` dict. The trusted function runs in-process as
+    fn(text, model_id, **options) -> str. Invalid settings raise ValueError;
+    inference failures preserve the original transcript.
+    """
+    if not isinstance(config, dict):
+        raise ValueError("punctuation config must be a dict")  # noqa: TRY004
+    backend = config.get("backend", "auto")
+    if backend == "custom":
+        return _custom(config)
+    if backend not in ("auto", "firered", "native", "off"):
+        raise ValueError("Invalid punctuation backend")
+    allowed = {"backend"}
+    if backend in ("auto", "firered"):
+        allowed.add("model")
+    if config.keys() - allowed:
+        raise ValueError("Unexpected punctuation settings for this backend")
+    if backend in ("native", "off"):
+        return None
+    force = backend == "firered"
+    if "model" not in config:
+        return FireRedPunc(force=force)
+    model = config["model"]
+    if not isinstance(model, (str, Path)) or not str(model).strip() or "://" in str(model):
+        raise ValueError("punctuation model must be a local directory")
+    bundle = Path(model).expanduser().absolute()
+    for filename in ("tokenizer.json", "punc.q8w.onnx"):
+        if not (bundle / filename).is_file():
+            raise ValueError(f"Missing punctuation model file: {bundle / filename}")
+    return FireRedPunc(loader=lambda: _load(bundle), force=force)
+
+
+def _custom(config):
+    if config.keys() - {"backend", "callable", "options"}:
+        raise ValueError("Unexpected custom punctuation settings")
+    target = config.get("callable")
+    module, _, name = target.partition(":") if isinstance(target, str) else ("", "", "")
+    if not name.isidentifier() or not all(part.isidentifier() for part in module.split(".")):
+        raise ValueError("Custom punctuation callable must be module:function")
+    options = config.get("options", {})
+    if not isinstance(options, dict) or options.keys() & {"text", "model_id"}:
+        raise ValueError("Invalid custom punctuation options")
+    options = options.copy()
+    try:
+        fn = getattr(importlib.import_module(module), name)
+        if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(fn.__call__):
+            raise TypeError("Punctuation callable must be synchronous")
+        inspect.signature(fn).bind("", "", **options)
+    except Exception as exc:
+        raise ValueError(f"Cannot configure punctuation callable {target}") from exc
+
+    def restore(text, model_id):
+        if not text.strip():
+            return text
+        try:
+            result = fn(text, model_id, **options)
+            if not isinstance(result, str) or not result.strip():
+                raise ValueError("Expected non-empty text")
+            return result
+        except Exception as exc:  # noqa: BLE001 - external plugin boundary
+            _LOG.warning("Custom punctuation failed (%s); using ASR text.", type(exc).__name__)
+            return text
+
+    return restore
+
+
 class FireRedPunc:
-    def __init__(self, loader=None):
+    def __init__(self, loader=None, *, force=False):
+        self._force = force
         self._loader = loader or _load
         self._restore = None
         self._lock = threading.Lock()
 
     def __call__(self, text: str, model_id: str) -> str:
         name = model_id.rstrip("/").rsplit("/", 1)[-1].lower()
-        if not text.strip() or name not in {"fireredasr2-aed-mlx", "fireredasr2-aed"}:
+        is_aed = name in {"fireredasr2-aed-mlx", "fireredasr2-aed"}
+        if not text.strip() or not (self._force or is_aed):
             return text
         with self._lock:
             try:
@@ -75,13 +154,16 @@ def _predict(ids, infer):
         start = end
 
 
-def _load():
+def _load(bundle: Path | None = None):
     import numpy as np
     import onnxruntime as ort
-    from huggingface_hub import hf_hub_download
     from tokenizers import Tokenizer
 
     def asset(filename):
+        if bundle is not None:
+            return str(bundle / filename)
+        from huggingface_hub import hf_hub_download
+
         return hf_hub_download(
             "jiangzhuo9357/fireredpunc-onnx", filename,
             revision="21ae0448b33874552d0c69dfcb0f1db45edf3f79", token=False,
