@@ -57,7 +57,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--log-dir", default=os.environ.get("MLX_ASR_LOG_DIR"),
                    help="append one JSON line per request to this directory")
     p.add_argument("--no-postprocess", action="store_true",
-                   help="return raw model output (skip digit normalization and hallucination filter)")
+                   help="return raw ASR output (skip all post-processing)")
+    p.add_argument("--no-punc", action="store_true",
+                   help="disable automatic FireRedPunc for FireRedASR2-AED")
     p.add_argument("--no-preload", action="store_true",
                    help="do not load the model before the first request")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -77,7 +79,8 @@ def main(argv: list[str] | None = None) -> int:
                          prepare_fn=prepare,
                          model_id=args.model,
                          log_fn=log,
-                         postprocess=not args.no_postprocess)
+                         postprocess=not args.no_postprocess,
+                         punctuation=not args.no_punc)
 
     if not args.no_preload:
         try:
