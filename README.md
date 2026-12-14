@@ -38,7 +38,7 @@ Both are small, unglamorous problems that every local-dictation setup hits:
 Requires macOS on Apple Silicon, Python ≥ 3.10, and `ffmpeg` (`brew install ffmpeg`).
 
 ```console
-git clone https://github.com/<you>/mlx-asr-server
+git clone https://github.com/5sfpvbg9c8-ops/mlx-asr-server
 cd mlx-asr-server
 python -m venv .venv && source .venv/bin/activate
 pip install -e '.[mlx]'        # mlx + mlx-audio, the model runtime
@@ -95,8 +95,33 @@ Roughly 12x faster than real time, which is what makes push-to-talk feel instant
 Any `mlx-audio` STT checkpoint that returns `text` works — the request path is
 model-agnostic. Verified here with `mlx-community/Fun-ASR-Nano-2512` (Chinese,
 punctuation and casing included) and `mlx-community/FireRedASR2-AED-mlx`
-(English, no punctuation). `--model` selects one; models load lazily and stay
-resident.
+(raw output has no punctuation). `--model` sets the default; a request can
+select another checkpoint with `model`.
+
+### FireRedASR2-AED punctuation
+
+With `pip install -e '.[mlx]'`, run:
+
+```console
+mlx-asr-server --model mlx-community/FireRedASR2-AED-mlx
+```
+
+The first nonempty FireRedASR2-AED transcript loads
+[FireRedPunc](https://huggingface.co/FireRedTeam/FireRedPunc) locally using a
+[pinned ONNX export](https://huggingface.co/jiangzhuo9357/fireredpunc-onnx/tree/21ae0448b33874552d0c69dfcb0f1db45edf3f79)
+(Apache-2.0, about 163 MB). The model runs on CPU, not a remote service.
+The weights are cached by Hugging Face, not bundled here. For offline use,
+transcribe a short sample once before setting `HF_HUB_OFFLINE=1`.
+
+* The request's effective model name must end in the path component
+  `FireRedASR2-AED-mlx` or `FireRedASR2-AED` (case insensitive).
+  Fun-ASR-Nano keeps its own punctuation and never loads FireRedPunc.
+* The restorer inserts Chinese marks for text containing Chinese characters,
+  ASCII marks otherwise. It preserves spelling, spacing and letter case.
+  Example: `你好今天天气怎么样我们一起去公园吧` → `你好，今天天气怎么样？我们一起去公园吧。`.
+* `--no-punc` skips FireRedPunc. `--no-postprocess` skips all post-processing.
+  If loading fails, the server warns and continues without restoration until
+  restarted. If only one prediction fails, the ASR text is kept for that request.
 
 ## Design notes
 
@@ -123,7 +148,7 @@ resident.
 
 ```console
 pip install -e '.[dev]'
-pytest -q          # 13 tests, no model weights required
+pytest -q          # no model weights required
 ```
 
 ## 中文说明
@@ -133,6 +158,10 @@ pytest -q          # 13 tests, no model weights required
 完全本地、离线、零调用成本。额外处理了两件本地听写一定会遇到的问题：中英混说时的数字
 还原（`GPT六个` → `GPT6`，但不动 `三个人` 这种正常表达），以及模型在噪声上吐出的
 幻觉文本（印地语/阿拉伯语字符、单字无限重复）直接丢弃。仅支持 Apple Silicon。
+
+选择 FireRedASR2-AED 时自动用 FireRedPunc 补中英文标点。首次识别出非空文本时
+会下载约 163 MB 的标点模型，之后可离线使用。`--no-punc` 仅关闭补标点，
+`--no-postprocess` 关闭全部后处理。默认的 Fun-ASR-Nano 不加载标点模型。
 
 ## License
 

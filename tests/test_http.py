@@ -88,3 +88,40 @@ def test_no_audio_is_400(server):
     with pytest.raises(urllib.error.HTTPError) as exc:
         urllib.request.urlopen(req, timeout=5)
     assert exc.value.code == 400
+
+
+AED = "mlx-community/FireRedASR2-AED-mlx"
+NANO = "mlx-community/Fun-ASR-Nano-2512"
+
+
+@pytest.mark.parametrize("default,requested,postprocess,punctuation,expected", [
+    (AED, "", True, True, "你好吗？"),
+    (AED, NANO, True, True, "你好吗"),
+    (NANO, AED, True, True, "你好吗？"),
+    (AED, "", False, True, "你好吗"),
+    (AED, "", True, False, "你好吗"),
+])
+def test_punctuation_routes_by_effective_model(monkeypatch, default, requested,
+                                               postprocess, punctuation, expected):
+    from mlx_asr_server import punctuation as punc
+
+    monkeypatch.setattr(punc, "_load", lambda: lambda text: text + "？")
+    logs = []
+    srv = make_server("127.0.0.1", 0, transcribe_fn=lambda *_: "你好吗",
+                      prepare_fn=lambda _: "unused", log_fn=logs.append,
+                      model_id=default,
+                      postprocess=postprocess, punctuation=punctuation)
+    with srv:
+        thread = threading.Thread(target=srv.handle_request, daemon=True)
+        thread.start()
+        req = urllib.request.Request(
+            _url(srv, "/v1/audio/transcriptions"),
+            data=_multipart(b"RIFF....WAVE", model=requested),
+            headers={"Content-Type": f"multipart/form-data; boundary={BOUNDARY}"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as response:
+            assert json.load(response)["text"] == expected
+        thread.join(5)
+    event = next(row for row in logs if row["evt"] == "transcribe")
+    assert event["raw"] == "你好吗"
+    assert event["text"] == expected

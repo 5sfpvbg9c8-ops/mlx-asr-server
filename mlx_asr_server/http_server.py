@@ -16,6 +16,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .normalize import normalize_numbers, sanitize
+from .punctuation import FireRedPunc
 
 _DATA_URL = re.compile(r"data:audio/[A-Za-z0-9.+-]+;base64,([A-Za-z0-9+/=\s]+)")
 
@@ -57,6 +58,7 @@ class Handler(BaseHTTPRequestHandler):
     model_id = ""
     log_fn = None
     postprocess = True
+    punctuate = None
 
     def _json(self, code: int, obj: dict) -> None:
         payload = json.dumps(obj, ensure_ascii=False).encode()
@@ -138,6 +140,8 @@ class Handler(BaseHTTPRequestHandler):
         raw_text = text
         if text and self.postprocess:
             text = sanitize(normalize_numbers(text))
+            if text and self.punctuate is not None:
+                text = self.punctuate(text, fields.get("model") or self.model_id)
         self.log_fn({"evt": "transcribe", "path": self.path, "bytes": len(audio),
                      "raw": raw_text, "text": text, "err": err,
                      "ms": int((time.time() - t0) * 1000)})
@@ -163,12 +167,14 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def make_server(host: str, port: int, *, transcribe_fn, prepare_fn,
-                model_id: str, log_fn=None, postprocess: bool = True) -> ThreadingHTTPServer:
+                model_id: str, log_fn=None, postprocess: bool = True,
+                punctuation: bool = True) -> ThreadingHTTPServer:
     handler = type("BoundHandler", (Handler,), {
         "transcribe_fn": staticmethod(transcribe_fn),
         "prepare_fn": staticmethod(prepare_fn),
         "model_id": model_id,
         "log_fn": staticmethod(log_fn or (lambda obj: None)),
         "postprocess": postprocess,
+        "punctuate": FireRedPunc() if postprocess and punctuation else None,
     })
     return ThreadingHTTPServer((host, port), handler)
