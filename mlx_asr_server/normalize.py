@@ -6,10 +6,9 @@ Two independent problems, both seen with real Mandarin/English mixed dictation:
    "GPT6", "X二零" for "X20"). Converting every Chinese numeral would wreck
    ordinary prose ("三个" -> "3个"), so we only convert runs that are adjacent
    to a Latin letter or digit.
-2. Hallucination. On noise, these models sometimes emit Hindi/Arabic/Thai, or
-   one character repeated dozens of times. For dictation input those are never
-   a real transcript, so they are dropped instead of typed into the user's
-   editor.
+2. Noise. process_text removes punctuation-only output and collapses repeated
+   nonnumeric characters without rejecting any script. Chinese hints or untagged
+   Chinese prose enable numeral conversion. sanitize retains its legacy zh/en filter.
 """
 
 from __future__ import annotations
@@ -89,7 +88,7 @@ def normalize_numbers(text: str, max_run: int = 3) -> str:
     return _RUN.sub(repl, text)
 
 
-# Scripts that never belong in a zh/en dictation transcript.
+# Legacy exclusions for sanitize only; not appropriate for multilingual ASR.
 _FOREIGN = re.compile(
     "[\u0900-\u097F"   # Devanagari
     "\u0600-\u06FF"    # Arabic
@@ -121,3 +120,18 @@ def sanitize(text: str) -> str:
     if _PUNCT_ONLY.match(t):
         return ""
     return t
+
+
+def process_text(text: str, language: str = '', model_id: str = '') -> str:
+    """Clean multilingual transcripts without inferring a script from the model."""
+    if not text or not any(char.isalnum() for char in text):
+        return ""
+    code = (language or "").lower().replace("_", "-").partition("-")[0]
+    # Preserve legacy dictation behavior on untagged Chinese prose, but leave
+    # foreign sentences with isolated Chinese numerals alone.
+    chinese_prose = not code and any(
+        "一" <= c <= "鿿" and c not in "零一二三四五六七八九十百千万亿两幺点" for c in text
+    )
+    if code in {"zh", "cmn", "chinese"} or chinese_prose:
+        text = normalize_numbers(text)
+    return _REPEAT.sub(lambda m: m[0] if m[1].isnumeric() else m[1], text.strip())

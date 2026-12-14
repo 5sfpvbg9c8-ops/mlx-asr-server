@@ -11,11 +11,12 @@ from __future__ import annotations
 import base64
 import json
 import re
+import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .normalize import normalize_numbers, sanitize
+from .normalize import process_text
 from .punctuation import FireRedPunc
 
 _DATA_URL = re.compile(r"data:audio/[A-Za-z0-9.+-]+;base64,([A-Za-z0-9+/=\s]+)")
@@ -59,6 +60,9 @@ class Handler(BaseHTTPRequestHandler):
     log_fn = None
     postprocess = True
     punctuate = None
+    router = None
+    cleanup = None
+    rules = True
 
     def _json(self, code: int, obj: dict) -> None:
         payload = json.dumps(obj, ensure_ascii=False).encode()
@@ -68,12 +72,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def do_GET(self) -> None:                                  # noqa: N802
+    def do_GET(self) -> None:
         path = self.path.rstrip("/")
         if path in ("/v1/models", "/models"):
             self._json(200, {"object": "list",
-                             "data": [{"id": self.model_id, "object": "model",
-                                       "owned_by": "mlx-asr-server"}]})
+                             "data": [{"id": mid, "object": "model", "owned_by": "mlx-asr-server"}
+                                      for mid in (self.router.models if self.router else [self.model_id])]})
         elif path in ("", "/health"):
             self._json(200, {"status": "ok", "model": self.model_id})
         else:
@@ -121,7 +125,7 @@ class Handler(BaseHTTPRequestHandler):
                 return base64.b64decode(str(payload[key]).split(",")[-1]), fields
         return None, fields
 
-    def do_POST(self) -> None:                                 # noqa: N802
+    def do_POST(self) -> None:
         t0 = time.time()
         raw = self._read_body()
         is_chat = self.path.startswith(("/v1/chat", "/chat"))
@@ -131,18 +135,34 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": {"message": "no audio in request"}})
             return
 
+        model = fields.get("model") or ""
+        language = fields.get("language") or ""
+        if self.router:
+            try:
+                model, language = self.router.select(model, language)
+            except ValueError as exc:
+                self._json(400, {"error": {"message": str(exc)}})
+                return
+        effective = model or self.model_id
         try:
-            path = self.prepare_fn(audio)
-            text = self.transcribe_fn(path, fields.get("model") or "")
+            # The audio preparer reuses scratch filenames: lock both steps together.
+            with self.decode_lock:
+                path = self.prepare_fn(audio)
+                text = (self.transcribe_fn(path, model, language) if self.router
+                        else self.transcribe_fn(path, model))
             err = None
         except Exception as exc:                              # noqa: BLE001
             text, err = "", f"{type(exc).__name__}: {exc}"
         raw_text = text
         if text and self.postprocess:
-            text = sanitize(normalize_numbers(text))
+            if self.rules:
+                text = process_text(text, language, effective)
             if text and self.punctuate is not None:
-                text = self.punctuate(text, fields.get("model") or self.model_id)
+                text = self.punctuate(text, effective)
+            if text and self.cleanup is not None:
+                text = self.cleanup(text, language)
         self.log_fn({"evt": "transcribe", "path": self.path, "bytes": len(audio),
+                     "model": effective, "language": language,
                      "raw": raw_text, "text": text, "err": err,
                      "ms": int((time.time() - t0) * 1000)})
         if err:
@@ -153,7 +173,7 @@ class Handler(BaseHTTPRequestHandler):
                 "id": "chatcmpl-" + uuid.uuid4().hex[:12],
                 "object": "chat.completion",
                 "created": int(time.time()),
-                "model": fields.get("model") or self.model_id,
+                "model": effective,
                 "choices": [{"index": 0, "finish_reason": "stop",
                              "message": {"role": "assistant", "content": text}}],
                 "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
@@ -168,13 +188,19 @@ class Handler(BaseHTTPRequestHandler):
 
 def make_server(host: str, port: int, *, transcribe_fn, prepare_fn,
                 model_id: str, log_fn=None, postprocess: bool = True,
-                punctuation: bool = True) -> ThreadingHTTPServer:
+                punctuation=True, router=None, cleanup=None, rules=True) -> ThreadingHTTPServer:
+    if punctuation is True:
+        punctuation = FireRedPunc() if postprocess else None
     handler = type("BoundHandler", (Handler,), {
         "transcribe_fn": staticmethod(transcribe_fn),
         "prepare_fn": staticmethod(prepare_fn),
         "model_id": model_id,
         "log_fn": staticmethod(log_fn or (lambda obj: None)),
         "postprocess": postprocess,
-        "punctuate": FireRedPunc() if postprocess and punctuation else None,
+        "router": router,
+        "decode_lock": threading.Lock(),
+        "rules": rules,
+        "cleanup": staticmethod(cleanup) if cleanup else None,
+        "punctuate": staticmethod(punctuation) if punctuation else None,
     })
     return ThreadingHTTPServer((host, port), handler)

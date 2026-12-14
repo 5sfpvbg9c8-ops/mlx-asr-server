@@ -1,15 +1,108 @@
 """Exercise routing without downloading model weights in CI."""
 
+import sys
 import warnings
+from types import SimpleNamespace
 
+import pytest
+
+from mlx_asr_server import punctuation
 from mlx_asr_server.transcribe import DEFAULT_MODEL
 
 AED = "mlx-community/FireRedASR2-AED-mlx"
 
 
-def test_only_firered_aed_uses_punctuation():
-    from mlx_asr_server import punctuation
+def test_custom_requires_synchronous_callable(monkeypatch):
+    async def restore(text, model_id):
+        return text
 
+    monkeypatch.setitem(sys.modules, "async_plugin", SimpleNamespace(restore=restore))
+    with pytest.raises(ValueError):
+        punctuation.make_punctuator({"backend": "custom", "callable": "async_plugin:restore"})
+
+
+def test_custom_is_bound_at_startup_and_preserves_transcripts(monkeypatch, caplog):
+    def plugin(text, model_id, *, suffix):
+        if text == "failure":
+            raise RuntimeError("private transcript")
+        if text in ("none", "blank"):
+            return None if text == "none" else "  "
+        return text + model_id + suffix
+
+    module = SimpleNamespace(restore=plugin)
+    monkeypatch.setitem(sys.modules, "local.plugins", module)
+    options = {"suffix": "!"}
+    restore = punctuation.make_punctuator({
+        "backend": "custom", "callable": "local.plugins:restore", "options": options,
+    })
+    module.restore = None
+    options.clear()
+    for text in (" ", "failure", "none", "blank"):
+        assert restore(text, AED) == text
+    assert "private transcript" not in caplog.text
+    assert restore("hi", "other:plugin") == "hiother:plugin!"
+
+
+@pytest.mark.parametrize("settings", [
+    {}, {"callable": "https://example.org:restore"}, {"callable": "./plugin.py:restore"},
+    {"callable": "sys:path"}, {"callable": "sys:missing"}, {"callable": "absent_pkg:restore"},
+    {"callable": "math:sqrt"}, {"callable": "builtins:print", "options": []},
+    {"callable": "builtins:print", "options": {"text": "override"}},
+])
+def test_invalid_plugin_fails_at_configuration(settings):
+    with pytest.raises(ValueError):
+        punctuation.make_punctuator({"backend": "custom", **settings})
+
+
+@pytest.mark.parametrize("backend", ["auto", "firered"])
+def test_local_bundle_without_hub(tmp_path, monkeypatch, backend):
+    config = {"backend": backend, "model": str(tmp_path)}
+    tokenizer = tmp_path / "tokenizer.json"
+    graph = tmp_path / "punc.q8w.onnx"
+    tokenizer.touch()
+    with pytest.raises(ValueError, match="punc.q8w.onnx"):
+        punctuation.make_punctuator(config)
+    graph.touch()
+    paths = []
+
+    def load_tokenizer(path):
+        paths.append(path)
+        return SimpleNamespace(token_to_id=lambda token: 0)
+
+    def load_session(path, providers):
+        paths.append(path)
+        raise OSError("broken local graph")
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+    monkeypatch.setitem(sys.modules, "numpy", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(InferenceSession=load_session))
+    monkeypatch.setitem(sys.modules, "tokenizers", SimpleNamespace(
+        Tokenizer=SimpleNamespace(from_file=load_tokenizer)))
+    restore = punctuation.make_punctuator(config)
+    assert not paths
+    assert restore("hi", AED) == "hi"
+    assert paths == [str(tokenizer), str(graph)]
+    for model in ("", None, "https://example.org/weights", "owner/repo", 42):
+        with pytest.raises(ValueError):
+            punctuation.make_punctuator({"model": model})
+
+
+def test_factory_routing(monkeypatch):
+    monkeypatch.setattr(punctuation, "_load", lambda: lambda text: text + "!")
+    auto = punctuation.make_punctuator({})
+    assert auto("hi", DEFAULT_MODEL) == "hi"
+    assert auto("hi", AED) == "hi!"
+    forced = punctuation.make_punctuator({"backend": "firered"})
+    assert forced("hi", DEFAULT_MODEL) == "hi!"
+    assert forced(" ", DEFAULT_MODEL) == " "
+    for backend in ("native", "off"):
+        assert punctuation.make_punctuator({"backend": backend}) is None
+    for config in (None, {"backend": []}, {"backend": "unknown"}, {"typo": True}):
+        with pytest.raises(ValueError):
+            punctuation.make_punctuator(config)
+
+
+def test_only_firered_aed_uses_punctuation():
     calls = []
     restore = punctuation.FireRedPunc(loader=lambda: lambda s: calls.append(s) or s + "？")
     assert restore("你好吗", AED) == "你好吗？"

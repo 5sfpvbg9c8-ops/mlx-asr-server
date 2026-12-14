@@ -1,0 +1,23 @@
+{
+  "stt": {
+    "model": "mlx-community/Fun-ASR-Nano-2512",
+    "routes": {
+      "zh": "mlx-community/Fun-ASR-Nano-2512",
+      "en": "mlx-community/parakeet-tdt-0.6b-v3",
+      "fr": "mlx-community/parakeet-tdt-0.6b-v3",
+      "es": "mlx-community/parakeet-tdt-0.6b-v3",
+      "ru": "mlx-community/parakeet-tdt-0.6b-v3",
+      "ar": "mlx-community/Qwen3-ASR-0.6B-4bit"
+    },
+    "models": [
+      "mlx-community/FireRedASR2-AED-mlx",
+      "mlx-community/whisper-large-v3-asr-4bit"
+    ]
+  },
+  "punctuation": {
+    "backend": "auto"
+  },
+  "cleanup": {
+    "backend": "rules"
+  }
+}
